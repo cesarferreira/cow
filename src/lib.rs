@@ -134,6 +134,65 @@ mod tests {
         }));
     }
 
+    fn lock_partial_tree(private: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let locked = private.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("partial"), "partial").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    fn no_private_directories_remain(root: &std::path::Path) -> bool {
+        fs::read_dir(root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".cow-tmp-")
+        })
+    }
+
+    #[test]
+    fn auto_restarts_cleanly_after_a_partial_tree_with_read_only_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("data"), "complete").unwrap();
+        let paths = crate::validation::validate_paths(&source, &destination).unwrap();
+
+        let result =
+            super::clone_validated_with(paths, CloneOptions::default(), |_, _, private| {
+                lock_partial_tree(private);
+                Err(BackendError::Unsupported(UnsupportedReason::Unavailable))
+            })
+            .unwrap();
+
+        assert_eq!(result.strategy, CloneStrategy::Copy);
+        assert!(!destination.join("locked").exists());
+        assert!(no_private_directories_remain(root.path()));
+    }
+
+    #[test]
+    fn failed_clone_removes_a_partial_tree_with_read_only_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        let paths = crate::validation::validate_paths(&source, &destination).unwrap();
+
+        let error = super::clone_validated_with(paths, CloneOptions::default(), |_, _, private| {
+            lock_partial_tree(private);
+            Err(BackendError::Fatal(crate::CowError::Cancelled))
+        })
+        .unwrap_err();
+
+        assert!(matches!(error, crate::CowError::Cancelled));
+        assert!(!destination.exists());
+        assert!(no_private_directories_remain(root.path()));
+    }
+
     #[test]
     fn required_cow_preserves_cross_device_as_a_typed_error() {
         let root = tempfile::tempdir().unwrap();

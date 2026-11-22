@@ -103,11 +103,30 @@ fn remove_private(path: &Path) -> Result<(), CowError> {
         }
     };
     let result = if metadata.file_type().is_dir() {
+        make_directories_writable(path);
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
     };
     result.map_err(|source| CowError::from_io("cleaning private destination", path, source))
+}
+
+/// A partial clone already carries the source's permissions, so a read-only
+/// directory (mode 0555) would block `remove_dir_all`. Restore owner access on
+/// every directory first, without following symlinks. Failures are ignored here
+/// because `remove_dir_all` reports anything that still blocks removal.
+fn make_directories_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    let Ok(entries) = fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            make_directories_writable(&entry.path());
+        }
+    }
 }
 
 fn c_path(path: &Path) -> io::Result<CString> {
@@ -192,6 +211,30 @@ mod tests {
                 .starts_with(".cow-tmp-")
         );
         assert!(!guard.path().exists());
+    }
+
+    #[test]
+    fn drop_removes_a_partial_tree_containing_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("clone");
+        let private_root;
+        {
+            let guard = DestinationGuard::new(&destination).unwrap();
+            private_root = guard.path().parent().unwrap().to_path_buf();
+            let locked = guard.path().join("outer/locked");
+            fs::create_dir_all(&locked).unwrap();
+            fs::write(locked.join("file"), "data").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(
+                guard.path().join("outer"),
+                fs::Permissions::from_mode(0o500),
+            )
+            .unwrap();
+        }
+        assert!(!private_root.exists());
+        assert!(!destination.exists());
     }
 
     #[test]
