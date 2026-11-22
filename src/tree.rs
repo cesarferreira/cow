@@ -107,16 +107,46 @@ pub(crate) fn copy_tree(
     destination: &Path,
 ) -> Result<TreeStats, CowError> {
     let mut buffer = vec![0_u8; 128 * 1024];
+    let kernel_copy = kernel_copy_is_physical(source, source_display, destination)?;
     clone_tree(
         source,
         source_display,
         destination,
-        &mut |path, input, destination| copy_file(path, input, destination, &mut buffer),
+        &mut |path, input, destination| {
+            copy_file(path, input, destination, &mut buffer, kernel_copy)
+        },
     )
     .map_err(|error| match error {
         BackendError::Fatal(error) => error,
         BackendError::Unsupported(_) => CowError::Unavailable("regular copy reported unsupported"),
     })
+}
+
+/// `copy_file_range` may share blocks instead of copying them when source and
+/// destination are on the same filesystem: XFS and Btrfs reflink, and NFS can
+/// do a server-side clone. A regular copy promises physical bytes, so the
+/// in-kernel fast path is only used across filesystems.
+fn kernel_copy_is_physical(
+    source: &File,
+    source_display: &Path,
+    destination: &Path,
+) -> Result<bool, CowError> {
+    if cfg!(not(target_os = "linux")) {
+        return Ok(false);
+    }
+    let unwrap = |error: BackendError| match error {
+        BackendError::Fatal(error) => error,
+        BackendError::Unsupported(_) => CowError::Unavailable("reading filesystem identity"),
+    };
+    let source_device = source
+        .metadata()
+        .map_err(|error| unwrap(io_error("reading source filesystem", source_display, error)))?
+        .dev();
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let destination_device = fs::metadata(parent)
+        .map_err(|error| unwrap(io_error("reading destination filesystem", parent, error)))?
+        .dev();
+    Ok(source_device != destination_device)
 }
 
 /// Walks the freshly cloned destination, since `clonefile(2)` reproduces a whole
@@ -313,6 +343,7 @@ fn copy_file(
     input: &File,
     destination: &Path,
     buffer: &mut [u8],
+    kernel_copy: bool,
 ) -> Result<(), BackendError> {
     let mut output = OpenOptions::new()
         .write(true)
@@ -321,10 +352,12 @@ fn copy_file(
         .map_err(|error| io_error("creating destination file", destination, error))?;
     #[cfg(target_os = "linux")]
     {
-        if copy_file_range_all(source, input, destination, &output)? {
+        if kernel_copy && copy_file_range_all(source, input, destination, &output)? {
             return Ok(());
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = kernel_copy;
     let mut input = input;
     loop {
         if crate::cancellation::requested() {
