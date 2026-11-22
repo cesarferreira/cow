@@ -76,7 +76,12 @@ where
         .ok_or_else(|| CowError::DestinationExists {
             path: destination.to_path_buf(),
         })?;
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    // A bare name such as `experiment` has the empty path as its parent, which
+    // canonicalize rejects, so treat it as the current directory.
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let parent = std::fs::canonicalize(parent).map_err(|source_error| {
         CowError::from_io("canonicalizing destination parent", parent, source_error)
     })?;

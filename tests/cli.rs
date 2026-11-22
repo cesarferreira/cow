@@ -109,3 +109,21 @@ fn require_cow_conflicts_with_copy_strategy() {
         .code(2)
         .stderr(predicate::str::contains("cannot be used"));
 }
+
+#[test]
+fn clone_accepts_bare_relative_names() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("project")).unwrap();
+    fs::write(root.path().join("project/data"), "hello").unwrap();
+
+    Command::cargo_bin("cow")
+        .unwrap()
+        .current_dir(root.path())
+        .args(["clone", "project", "experiment"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(root.path().join("experiment/data")).unwrap(),
+        "hello"
+    );
+}
