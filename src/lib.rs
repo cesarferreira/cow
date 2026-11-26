@@ -7,14 +7,16 @@ mod tree;
 mod types;
 mod validation;
 mod venv;
+mod worktree;
 
 use std::{fs::File, path::Path, time::Instant};
 
 pub use error::CowError;
 pub use types::{
-    CloneOptions, CloneResult, CloneStrategy, CowCapability, FilesystemInfo, StaleVenv,
-    StrategyPreference,
+    CloneOptions, CloneResult, CloneStrategy, CowCapability, FilesystemInfo, SeedOptions,
+    SeedResult, StaleVenv, StrategyPreference, WorktreeTarget,
 };
+pub use worktree::seed_worktree;
 
 #[doc(hidden)]
 pub fn install_interrupt_handler() -> Result<(), CowError> {

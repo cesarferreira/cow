@@ -79,6 +79,54 @@ pub struct StaleVenv {
     pub files: Vec<PathBuf>,
 }
 
+/// Which commit a seeded worktree checks out. These map to the forms of
+/// `git worktree add`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorktreeTarget {
+    /// Create `name` at `start` (default `HEAD`), like `git worktree add -b`.
+    NewBranch { name: String, start: Option<String> },
+    /// Check out an existing branch that no other worktree has checked out.
+    Branch(String),
+    /// Detach `HEAD` at a commit (default `HEAD`), like `--detach`.
+    Detached(Option<String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SeedOptions {
+    pub target: WorktreeTarget,
+    pub clone: CloneOptions,
+    /// Keep virtualenvs that refer to the source instead of removing them.
+    /// A kept one silently runs the source's code; a removed one fails loudly
+    /// until it is recreated, for example with `uv sync`.
+    pub keep_stale_venvs: bool,
+}
+
+impl SeedOptions {
+    /// Seeding requires copy-on-write by default. Without it, the seed would be
+    /// a full physical copy of the source, `.git` included, which is slower and
+    /// larger than a plain `git worktree add`. Set `clone` to allow a copy.
+    pub fn new(target: WorktreeTarget) -> Self {
+        Self {
+            target,
+            clone: CloneOptions::require_cow(),
+            keep_stale_venvs: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SeedResult {
+    /// The clone of the source worktree. `destination` and stale venv paths
+    /// refer to the new worktree.
+    pub clone: CloneResult,
+    /// The commit the new worktree has checked out.
+    pub head: String,
+    /// Virtualenvs that referred to the source and were therefore left out of
+    /// the new worktree. Empty when `keep_stale_venvs` is set; kept venvs are
+    /// then in `clone.stale_venvs`.
+    pub removed_venvs: Vec<StaleVenv>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilesystemInfo {
     pub path: PathBuf,

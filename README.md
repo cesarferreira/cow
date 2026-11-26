@@ -150,6 +150,42 @@ the `.pth` and `direct_url.json` files in `site-packages`. A venv whose path
 was recorded through some other symlinked spelling of the source is not
 detected.
 
+### Seeding Git worktrees (library)
+
+`seed_worktree` creates a Git worktree that starts as a CoW clone of an
+existing one. Ignored dependencies and build outputs such as `node_modules`
+and `target/` are already in place. Tracked files that already match the
+target commit keep sharing blocks with the source:
+
+```rust
+use cow::{SeedOptions, WorktreeTarget, seed_worktree};
+
+let seeded = seed_worktree(
+    "./project",
+    "../project-feature",
+    SeedOptions::new(WorktreeTarget::NewBranch {
+        name: "feature".into(),
+        start: Some("main".into()),
+    }),
+)?;
+println!("checked out {}", seeded.head);
+# Ok::<(), cow::CowError>(())
+```
+
+The result is a normal worktree registered with `git worktree add`. Tracked
+files match the target commit, and untracked files that are not ignored are
+not carried over. Seeding also leaves out:
+
+- virtualenvs that refer to the source (listed in `removed_venvs`; set
+  `keep_stale_venvs` to keep them)
+- linked worktrees nested inside the source
+- top-level `.jj`, `.hg`, `.sl`, `.svn`, `.pijul`, and `.bzr` directories
+
+Seeding requires CoW by default and fails rather than make a full copy. It
+does not run the `post-checkout` hook, and it rejects repositories with
+submodules. Other caches that embed the source's absolute path, such as CMake
+build directories, are carried over unchanged.
+
 <a id="performance"></a>
 ## Performance: CoW vs copy vs Git worktree
 

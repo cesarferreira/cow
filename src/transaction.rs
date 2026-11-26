@@ -90,7 +90,7 @@ impl Drop for DestinationGuard {
     }
 }
 
-fn remove_private(path: &Path) -> Result<(), CowError> {
+pub(crate) fn remove_private(path: &Path) -> Result<(), CowError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -135,7 +135,7 @@ fn c_path(path: &Path) -> io::Result<CString> {
 }
 
 #[cfg(target_os = "macos")]
-fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     let source = c_path(source)?;
     let destination = c_path(destination)?;
     // SAFETY: Both pointers reference valid NUL-terminated path bytes for this call.
@@ -156,7 +156,7 @@ fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     let source = c_path(source)?;
     let destination = c_path(destination)?;
     // SAFETY: Both pointers reference valid NUL-terminated path bytes for this call.
