@@ -152,10 +152,10 @@ detected.
 
 ### Seeding Git worktrees (library)
 
-`seed_worktree` creates a Git worktree that starts as a CoW clone of an
-existing one. Ignored dependencies and build outputs such as `node_modules`
-and `target/` are already in place. Tracked files that already match the
-target commit keep sharing blocks with the source:
+`seed_worktree` runs a normal `git worktree add` and then clones the source
+worktree's ignored files into the new one. Dependencies and build outputs such
+as `node_modules` and `target/` are in place at once, and with CoW they share
+blocks with the source:
 
 ```rust
 use cow::{SeedOptions, WorktreeTarget, seed_worktree};
@@ -168,23 +168,37 @@ let seeded = seed_worktree(
         start: Some("main".into()),
     }),
 )?;
-println!("checked out {}", seeded.head);
+println!("checked out {}, carried {:?}", seeded.head, seeded.entries);
 # Ok::<(), cow::CowError>(())
 ```
 
-The result is a normal worktree registered with `git worktree add`. Tracked
-files match the target commit, and untracked files that are not ignored are
-not carried over. Seeding also leaves out:
+Tracked files come from Git's own checkout, so hooks, Git LFS, and sparse
+checkout behave as with `git worktree add`. The ignored entries are what
+`git ls-files --others --ignored --exclude-standard --directory` lists; a
+wholly ignored directory is cloned as one tree. Untracked files that are not
+ignored are not carried over. Seeding leaves out:
 
-- virtualenvs that refer to the source (listed in `removed_venvs`; set
-  `keep_stale_venvs` to keep them)
-- linked worktrees nested inside the source
-- top-level `.jj`, `.hg`, `.sl`, `.svn`, `.pijul`, and `.bzr` directories
+- virtualenvs that record the source's absolute path (listed in
+  `removed_venvs`; set `keep_stale_venvs` to keep them)
+- entries that are, contain, or sit inside another worktree
+- `.jj`, `.hg`, `.sl`, `.svn`, `.pijul`, and `.bzr` directories
+- entries whose parent in the new worktree is a symlink
+- entries the checkout already created
 
-Seeding requires CoW by default and fails rather than make a full copy. It
-does not run the `post-checkout` hook, and it rejects repositories with
-submodules. Other caches that embed the source's absolute path, such as CMake
-build directories, are carried over unchanged.
+Seeding requires CoW by default and removes the new worktree, and any branch
+it created, rather than physically copying the caches. Other caches that embed
+the source's absolute path, such as CMake build directories, are carried over
+unchanged.
+
+The design follows Worktrunk's `wt step copy-ignored`. Cloning the tracked
+files as well was measured and rejected: Git then reads every cloned file to
+rebuild the index, which on Linux XFS took 43 s against 7 s for a checkout plus
+ignored files (20,000 tracked and 40,000 ignored files). To measure your own
+repository:
+
+```bash
+cargo run --release --example seed_bench -- --repo ~/code/project --require-cow
+```
 
 <a id="performance"></a>
 ## Performance: CoW vs copy vs Git worktree

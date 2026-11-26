@@ -1,11 +1,11 @@
 use std::{
     fs,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::Command,
 };
 
 use cow::{CloneOptions, CowError, SeedOptions, WorktreeTarget, seed_worktree};
-use filetime::FileTime;
 
 fn git(directory: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -45,15 +45,17 @@ fn new_branch(name: &str, start: Option<&str>) -> WorktreeTarget {
     }
 }
 
+const GITIGNORE: &str = "cache/\n.venv/\n.env\n*.generated\nlanes/\n.worktrees/\n.jj/\n";
+
 /// A repository on `main` (commit A) with a `feature` branch (commit B) that
-/// changes, deletes, and adds a file. The worktree also holds an ignored
-/// cache, an untracked file, and an uncommitted edit.
+/// changes, deletes, and adds a file. The worktree also holds ignored caches,
+/// an untracked file, and an uncommitted edit.
 fn repository(root: &Path) -> PathBuf {
     let source = root.join("project");
-    fs::create_dir(&source).unwrap();
+    fs::create_dir_all(source.join("src")).unwrap();
     git(&source, &["init", "-q", "-b", "main"]);
-    fs::write(source.join(".gitignore"), "cache/\n.venv/\n").unwrap();
-    fs::write(source.join("keep.txt"), "same\n").unwrap();
+    fs::write(source.join(".gitignore"), GITIGNORE).unwrap();
+    fs::write(source.join("src/lib.rs"), "lib\n").unwrap();
     fs::write(source.join("changes.txt"), "a\n").unwrap();
     fs::write(source.join("gone.txt"), "gone\n").unwrap();
     git(&source, &["add", "."]);
@@ -68,10 +70,10 @@ fn repository(root: &Path) -> PathBuf {
 
     fs::create_dir(source.join("cache")).unwrap();
     fs::write(source.join("cache/blob"), "expensive\n").unwrap();
+    fs::write(source.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(source.join("src/schema.generated"), "generated\n").unwrap();
     fs::write(source.join("wip.txt"), "work in progress\n").unwrap();
     fs::write(source.join("changes.txt"), "a\nuncommitted\n").unwrap();
-    let old = FileTime::from_unix_time(1_000_000_000, 0);
-    filetime::set_file_mtime(source.join("keep.txt"), old).unwrap();
     source
 }
 
@@ -83,8 +85,17 @@ fn leftovers(parent: &Path) -> Vec<String> {
         .collect()
 }
 
+fn sorted(paths: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<String> = paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn seeded_worktree_matches_the_target_commit_and_keeps_ignored_files() {
+fn seeded_worktree_checks_out_the_target_and_carries_ignored_files() {
     let root = tempfile::tempdir().unwrap();
     let source = repository(root.path());
     let destination = root.path().join("seeded");
@@ -97,13 +108,20 @@ fn seeded_worktree_matches_the_target_commit_and_keeps_ignored_files() {
     .unwrap();
 
     let destination = destination.canonicalize().unwrap();
-    assert_eq!(result.clone.destination, destination);
+    assert_eq!(result.destination, destination);
+    assert_eq!(result.source, source.canonicalize().unwrap());
     assert_eq!(result.head, git(&source, &["rev-parse", "feature"]).trim());
     assert_eq!(
         git(&destination, &["branch", "--show-current"]).trim(),
         "seeded"
     );
     assert_eq!(git(&destination, &["status", "--porcelain"]), "");
+    assert_eq!(
+        sorted(&result.entries),
+        [".env", "cache", "src/schema.generated"]
+    );
+    assert_eq!(result.files, 3);
+    assert!(result.strategy.is_some());
 
     assert_eq!(
         fs::read_to_string(destination.join("changes.txt")).unwrap(),
@@ -116,41 +134,77 @@ fn seeded_worktree_matches_the_target_commit_and_keeps_ignored_files() {
         fs::read_to_string(destination.join("cache/blob")).unwrap(),
         "expensive\n"
     );
-    assert!(destination.join(".git").is_file());
+    assert!(destination.join(".env").is_file());
+    assert!(destination.join("src/schema.generated").is_file());
 
     assert_eq!(
         fs::read_to_string(source.join("changes.txt")).unwrap(),
         "a\nuncommitted\n"
     );
-    assert!(source.join("wip.txt").is_file());
     assert!(git(&source, &["worktree", "list"]).contains("[seeded]"));
     assert!(leftovers(root.path()).is_empty());
+    assert!(leftovers(&destination).is_empty());
 }
 
 #[test]
-fn files_that_already_match_the_target_are_not_rewritten() {
+fn carried_files_are_independent_of_the_source() {
     let root = tempfile::tempdir().unwrap();
     let source = repository(root.path());
     let destination = root.path().join("seeded");
+    seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
 
-    seed_worktree(
+    fs::write(destination.join("cache/blob"), "changed\n").unwrap();
+    assert_eq!(
+        fs::read_to_string(source.join("cache/blob")).unwrap(),
+        "expensive\n"
+    );
+}
+
+#[test]
+fn ignored_symlinks_are_recreated_verbatim() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    symlink("cache/blob", source.join("link.generated")).unwrap();
+
+    let destination = root.path().join("seeded");
+    seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
+
+    assert_eq!(
+        fs::read_link(destination.join("link.generated")).unwrap(),
+        Path::new("cache/blob")
+    );
+}
+
+#[test]
+fn entries_below_a_checked_out_symlink_are_skipped() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    let outside = root.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    // On `linked`, `src` is a symlink out of the worktree. The source's
+    // ignored `src/schema.generated` must not be written through it.
+    git(&source, &["switch", "-q", "-c", "linked"]);
+    git(&source, &["rm", "-q", "-r", "--cached", "src"]);
+    let moved = root.path().join("src-moved");
+    fs::rename(source.join("src"), &moved).unwrap();
+    symlink(&outside, source.join("src")).unwrap();
+    git(&source, &["add", "src"]);
+    git(&source, &["commit", "-q", "-m", "symlinked src"]);
+    fs::remove_file(source.join("src")).unwrap();
+    git(&source, &["switch", "-q", "-f", "main"]);
+    fs::write(source.join("src/schema.generated"), "generated\n").unwrap();
+
+    let destination = root.path().join("seeded");
+    let result = seed_worktree(
         &source,
         &destination,
-        options(new_branch("seeded", Some("feature"))),
+        options(WorktreeTarget::Branch("linked".into())),
     )
     .unwrap();
 
-    // Git would give a rewritten file a new modification time; a kept clone
-    // still has the source's old one.
-    let mtime = |path: &Path| FileTime::from_last_modification_time(&fs::metadata(path).unwrap());
-    assert_eq!(
-        mtime(&destination.join("keep.txt")),
-        FileTime::from_unix_time(1_000_000_000, 0)
-    );
-    assert_ne!(
-        mtime(&destination.join("changes.txt")),
-        mtime(&source.join("changes.txt"))
-    );
+    assert!(destination.join("src").is_symlink());
+    assert!(!outside.join("schema.generated").exists());
+    assert!(!sorted(&result.entries).contains(&"src/schema.generated".into()));
 }
 
 #[test]
@@ -179,7 +233,7 @@ fn detached_and_existing_branch_targets() {
         git(&existing, &["branch", "--show-current"]).trim(),
         "feature"
     );
-    assert_eq!(git(&existing, &["status", "--porcelain"]), "");
+    assert!(existing.join("cache/blob").is_file());
 }
 
 #[test]
@@ -199,14 +253,10 @@ fn a_linked_worktree_can_be_the_source() {
 
     assert!(second.join("cache/blob").is_file());
     assert_eq!(git(&second, &["status", "--porcelain"]), "");
-    assert_eq!(
-        fs::read_to_string(second.join("changes.txt")).unwrap(),
-        "b\n"
-    );
 }
 
 #[test]
-fn linked_worktrees_nested_in_the_source_are_left_out() {
+fn ignored_directories_holding_other_worktrees_are_left_out() {
     let root = tempfile::tempdir().unwrap();
     let source = repository(root.path());
     let nested = source.join("lanes/nested");
@@ -225,8 +275,21 @@ fn linked_worktrees_nested_in_the_source_are_left_out() {
     let destination = root.path().join("seeded");
     seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
 
-    assert!(!destination.join("lanes/nested").exists());
-    assert!(nested.join(".git").is_file());
+    assert!(!destination.join("lanes").exists());
+    assert!(destination.join("cache/blob").is_file());
+}
+
+#[test]
+fn a_destination_inside_an_ignored_directory_of_the_source_does_not_recurse() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    fs::create_dir(source.join(".worktrees")).unwrap();
+    let destination = source.join(".worktrees/lane");
+
+    seed_worktree(&source, &destination, options(new_branch("lane", None))).unwrap();
+
+    assert!(!destination.join(".worktrees").exists());
+    assert!(destination.join("cache/blob").is_file());
 }
 
 #[test]
@@ -236,8 +299,7 @@ fn a_failed_worktree_add_leaves_nothing_behind() {
     let destination = root.path().join("seeded");
     let before = git(&source, &["worktree", "list", "--porcelain"]);
 
-    // `main` already exists, so `git worktree add -b main` fails after the
-    // clone has been staged.
+    // `main` already exists, so `git worktree add -b main` fails.
     let error =
         seed_worktree(&source, &destination, options(new_branch("main", None))).unwrap_err();
 
@@ -252,14 +314,37 @@ fn a_failed_worktree_add_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_failure_after_the_checkout_removes_the_worktree_and_new_branch() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    let destination = root.path().join("seeded");
+    let before = git(&source, &["worktree", "list", "--porcelain"]);
+
+    // This test filesystem is not guaranteed to support CoW. Where it does,
+    // the seed succeeds and there is nothing to clean up.
+    let result = seed_worktree(
+        &source,
+        &destination,
+        SeedOptions::new(new_branch("seeded", None)),
+    );
+    if let Err(error) = result {
+        assert!(matches!(error, CowError::CowUnsupported { .. }), "{error}");
+        assert!(!destination.exists());
+        assert_eq!(git(&source, &["worktree", "list", "--porcelain"]), before);
+        assert_eq!(git(&source, &["branch", "--list", "seeded"]), "");
+    } else {
+        eprintln!("skipped: this filesystem supports CoW");
+    }
+}
+
+#[test]
 fn rejects_paths_that_are_not_a_worktree_top_level() {
     let root = tempfile::tempdir().unwrap();
     let source = repository(root.path());
-    fs::create_dir(source.join("sub")).unwrap();
     let plain = root.path().join("plain");
     fs::create_dir(&plain).unwrap();
 
-    for path in [source.join("sub"), plain] {
+    for path in [source.join("src"), plain] {
         let error = seed_worktree(
             &path,
             root.path().join("seeded"),
@@ -268,22 +353,6 @@ fn rejects_paths_that_are_not_a_worktree_top_level() {
         .unwrap_err();
         assert!(matches!(error, CowError::NotAWorktree { .. }), "{error}");
     }
-}
-
-#[test]
-fn rejects_repositories_with_submodules() {
-    let root = tempfile::tempdir().unwrap();
-    let source = repository(root.path());
-    fs::write(source.join(".gitmodules"), "").unwrap();
-
-    let error = seed_worktree(
-        &source,
-        root.path().join("seeded"),
-        options(new_branch("seeded", None)),
-    )
-    .unwrap_err();
-    assert!(matches!(error, CowError::SubmodulesUnsupported { .. }));
-    assert!(leftovers(root.path()).is_empty());
 }
 
 #[test]
@@ -323,9 +392,32 @@ fn stale_venvs_are_left_out_and_reported() {
     let destination = destination.canonicalize().unwrap();
     assert!(!destination.join(".venv").exists());
     assert!(source.join(".venv/pyvenv.cfg").is_file());
-    assert!(result.clone.stale_venvs.is_empty());
+    assert!(result.stale_venvs.is_empty());
     assert_eq!(result.removed_venvs.len(), 1);
     assert_eq!(result.removed_venvs[0].path, destination.join(".venv"));
+    assert!(destination.join("cache/blob").is_file());
+}
+
+#[test]
+fn venvs_inside_an_ignored_directory_are_matched_against_the_worktree_root() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    // An editable install records the project's source directory, not the
+    // venv's own path.
+    let site = source.join("cache/env/lib/python3.13/site-packages");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(source.join("cache/env/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    fs::write(
+        site.join("__editable__.demo.pth"),
+        format!("{}/src\n", source.display()),
+    )
+    .unwrap();
+
+    let destination = root.path().join("seeded");
+    let result = seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
+
+    assert_eq!(result.removed_venvs.len(), 1);
+    assert!(!destination.join("cache/env").exists());
     assert!(destination.join("cache/blob").is_file());
 }
 
@@ -349,16 +441,14 @@ fn stale_venvs_can_be_kept() {
     let destination = destination.canonicalize().unwrap();
     assert!(destination.join(".venv/pyvenv.cfg").is_file());
     assert!(result.removed_venvs.is_empty());
-    assert_eq!(result.clone.stale_venvs.len(), 1);
-    assert_eq!(result.clone.stale_venvs[0].path, destination.join(".venv"));
+    assert_eq!(result.stale_venvs.len(), 1);
+    assert_eq!(result.stale_venvs[0].path, destination.join(".venv"));
 }
 
 #[test]
 fn other_version_control_directories_are_left_out() {
     let root = tempfile::tempdir().unwrap();
     let source = repository(root.path());
-    fs::write(source.join(".gitignore"), "cache/\n.venv/\n.jj/\n").unwrap();
-    git(&source, &["commit", "-q", "-am", "ignore jj"]);
     fs::create_dir_all(source.join(".jj/repo")).unwrap();
     fs::write(source.join(".jj/repo/store"), "jj").unwrap();
 

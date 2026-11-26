@@ -1,37 +1,41 @@
-//! Seeds a new Git worktree from an existing one.
+//! Seeds a new Git worktree with the ignored files of an existing one.
 //!
-//! A plain `git worktree add` writes every tracked file and starts with no
-//! ignored files, so dependencies and build outputs must be rebuilt. Seeding
-//! instead clones the whole source worktree, ignored caches included, and then
-//! lets Git correct only the tracked files that differ from the target commit.
-//! Unchanged files keep sharing blocks with the source.
+//! A plain `git worktree add` starts with no ignored files, so dependencies
+//! and build outputs must be rebuilt in every worktree. Seeding runs a normal
+//! `git worktree add` and then clones each ignored entry of the source into
+//! the new worktree with copy-on-write, so caches such as `node_modules` or
+//! `target/` are in place at almost no disk cost.
 //!
-//! The sequence is:
+//! This follows Worktrunk's `wt step copy-ignored`. Cloning the tracked files
+//! too was measured and rejected: a clone is a new inode, so Git's first index
+//! refresh reads every tracked file from disk, which cost more than writing a
+//! fresh checkout (`examples/seed_bench.rs`, Worktrunk issue #3150).
 //!
-//! 1. Clone the source worktree into a private staging directory and remove
-//!    the clone's `.git`, any linked worktrees nested inside it, other VCS
-//!    directories, and virtualenvs that refer to the source.
-//! 2. Run `git worktree add --no-checkout`, which registers the worktree and
-//!    creates only its `.git` file.
-//! 3. Move that `.git` file into the staging directory and rename the staging
-//!    directory to the destination.
-//! 4. Run `git reset --mixed` and `git update-index --refresh`, so the index
-//!    matches the target commit and records the stat data of files that
-//!    already match it. Then `git reset --hard` rewrites only the files that
-//!    differ, and `git clean -fd` removes untracked files copied from the
-//!    source. Ignored files stay.
+//! The steps are:
 //!
-//! If any step fails, the staging directory, the worktree registration, and a
-//! branch created by this call are removed.
+//! 1. `git worktree add`, a normal checkout, so hooks, filters such as Git
+//!    LFS, and sparse checkout behave as usual.
+//! 2. List the source's ignored entries with
+//!    `git ls-files --others --ignored --exclude-standard --directory`, where a
+//!    wholly ignored directory is one entry.
+//! 3. Clone each entry that does not already exist in the new worktree.
+//! 4. Remove cloned virtualenvs that still refer to the source.
+//!
+//! If a step fails, the worktree and a branch created by this call are
+//! removed.
 
 use std::{
     ffi::OsStr,
     fs,
-    path::{Path, PathBuf},
+    os::unix::fs::symlink,
+    path::{Component, Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
-use crate::{CowError, SeedOptions, SeedResult, WorktreeTarget, transaction};
+use crate::{
+    CloneStrategy, CowError, SeedOptions, SeedResult, StaleVenv, WorktreeTarget, transaction,
+};
 
 /// Variables that would point Git at another repository than the `-C` path.
 /// They are set, for example, when this runs inside a Git hook.
@@ -45,99 +49,123 @@ const REPOSITORY_ENV: [&str; 7] = [
     "GIT_NAMESPACE",
 ];
 
-/// Top-level state of other version control systems. A copy would be a second
+/// State of other version control systems. A copy would be a second
 /// repository that shares history with the source but is not linked to it.
 /// Worktrunk leaves out the same names.
 const OTHER_VCS_DIRECTORIES: [&str; 6] = [".jj", ".hg", ".sl", ".svn", ".pijul", ".bzr"];
 
-/// Creates a Git worktree at `destination` that starts as a copy-on-write
-/// clone of the worktree at `source`, including its ignored files.
+/// Creates a Git worktree at `destination` with `git worktree add`, then
+/// clones the ignored files of the worktree at `source` into it.
 ///
 /// `source` must be the top level of a worktree, either the main one or a
-/// linked one. `destination` must not exist. Tracked files end up exactly as
-/// in the target commit, and untracked files that are not ignored are not
-/// carried over. Ignored files, such as `node_modules`, `target/`, or
-/// `.venv`, are carried over as they are in the source.
+/// linked one. `destination` must not exist. Tracked files come from the
+/// normal checkout. Untracked files that are not ignored are not carried
+/// over. An ignored entry that the checkout already created is left alone.
 ///
-/// Unlike `git worktree add`, this does not run the `post-checkout` hook.
+/// Left out of the carried entries:
 ///
-/// Caches that record the source's absolute path would keep pointing at the
-/// source. Python virtualenvs of this kind are left out and listed in
-/// [`SeedResult::removed_venvs`], unless
-/// [`SeedOptions::keep_stale_venvs`] is set. Other such caches, for example
-/// CMake build directories, are carried over unchanged.
+/// - virtualenvs that record the source's absolute path, listed in
+///   [`SeedResult::removed_venvs`] unless [`SeedOptions::keep_stale_venvs`]
+///   is set;
+/// - entries that are, contain, or sit inside another worktree;
+/// - `.jj`, `.hg`, `.sl`, `.svn`, `.pijul`, and `.bzr` directories;
+/// - entries whose parent in the new worktree is a symlink, so a cloned entry
+///   can never land outside it.
 ///
-/// Also left out: the source's linked worktrees nested inside it, and the
-/// top-level directories of other version control systems such as `.jj`.
+/// Other caches that record the source's absolute path, for example CMake
+/// build directories, are carried over unchanged and keep pointing at it.
 pub fn seed_worktree(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     options: SeedOptions,
 ) -> Result<SeedResult, CowError> {
+    let started = Instant::now();
+    let requested_source = std::path::absolute(source.as_ref())
+        .map(|path| path.components().collect::<PathBuf>())
+        .unwrap_or_else(|_| source.as_ref().to_path_buf());
     let source = worktree_root(source.as_ref())?;
-    if fs::symlink_metadata(source.join(".gitmodules")).is_ok() {
-        return Err(CowError::SubmodulesUnsupported { path: source });
-    }
     let destination = new_destination(destination.as_ref())?;
-    let parent = destination
-        .parent()
-        .expect("new_destination returns a path with a parent");
-    let staging = parent.join(format!(".cow-seed-{:016x}", rand::random::<u64>()));
-
-    let mut cleanup = Cleanup {
-        source: source.clone(),
-        staging: Some(staging.clone()),
-        worktree: None,
-        branch: None,
-    };
-
-    let mut clone = crate::clone_dir(&source, &staging, options.clone)?;
-    transaction::remove_private(&staging.join(".git"))?;
-    for name in OTHER_VCS_DIRECTORIES {
-        transaction::remove_private(&staging.join(name))?;
-    }
-    for nested in nested_worktrees(&source)? {
-        transaction::remove_private(&staging.join(nested))?;
-    }
-    let mut removed_venvs = if options.keep_stale_venvs {
-        Vec::new()
-    } else {
-        std::mem::take(&mut clone.stale_venvs)
-    };
-    for venv in &removed_venvs {
-        transaction::remove_private(&venv.path)?;
+    let mut aliases = vec![source.clone()];
+    if requested_source != source {
+        aliases.push(requested_source);
     }
 
     git(&source, worktree_add_args(&destination, &options.target))?;
-    cleanup.worktree = Some(destination.clone());
-    if let WorktreeTarget::NewBranch { name, .. } = &options.target {
-        cleanup.branch = Some(name.clone());
+    let mut cleanup = Cleanup {
+        source: source.clone(),
+        worktree: Some(destination.clone()),
+        branch: match &options.target {
+            WorktreeTarget::NewBranch { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+    };
+
+    let worktrees = worktree_paths(&source)?;
+    let mut result = SeedResult {
+        source: source.clone(),
+        destination: destination.clone(),
+        head: git(&destination, ["rev-parse", "HEAD"])?.trim().to_owned(),
+        strategy: None,
+        entries: Vec::new(),
+        logical_bytes: 0,
+        files: 0,
+        skipped: 0,
+        stale_venvs: Vec::new(),
+        removed_venvs: Vec::new(),
+        duration: Default::default(),
+    };
+    for entry in ignored_entries(&source)? {
+        if is_excluded(&entry) || touches_worktree(&source.join(&entry), &worktrees) {
+            continue;
+        }
+        let from = source.join(&entry);
+        let to = destination.join(&entry);
+        // An entry that vanished since the listing, for example a build output
+        // a running build replaced, is not a reason to fail.
+        let Ok(metadata) = fs::symlink_metadata(&from) else {
+            continue;
+        };
+        if fs::symlink_metadata(&to).is_ok() || !prepare_parent(&destination, &entry)? {
+            continue;
+        }
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&from)
+                .map_err(|error| CowError::from_io("reading ignored symlink", &from, error))?;
+            symlink(&target, &to)
+                .map_err(|error| CowError::from_io("creating ignored symlink", &to, error))?;
+        } else if metadata.is_dir() || metadata.is_file() {
+            let clone = crate::clone_entry(&from, &to, options.clone, &aliases)?;
+            result.strategy = Some(match result.strategy {
+                Some(CloneStrategy::Copy) => CloneStrategy::Copy,
+                _ => clone.strategy,
+            });
+            result.logical_bytes += clone.logical_bytes;
+            result.files += clone.files;
+            result.skipped += clone.skipped;
+            result.stale_venvs.extend(clone.stale_venvs);
+        } else {
+            result.skipped += 1;
+            continue;
+        }
+        result.entries.push(entry);
     }
 
-    move_into_place(&staging, &destination)?;
-    cleanup.staging = None;
-
-    git(&destination, ["reset", "-q", "--mixed"])?;
-    // Exits non-zero when files differ from the index; `reset --hard` handles
-    // those next, so only a failure to run at all matters here.
-    git_allow_failure(&destination, ["update-index", "-q", "--refresh"])?;
-    git(&destination, ["reset", "-q", "--hard"])?;
-    git(&destination, ["clean", "-q", "-f", "-d"])?;
-    let head = git(&destination, ["rev-parse", "HEAD"])?.trim().to_owned();
+    if !options.keep_stale_venvs {
+        for venv in &result.stale_venvs {
+            transaction::remove_private(&venv.path)?;
+        }
+        result.removed_venvs = std::mem::take(&mut result.stale_venvs);
+    }
+    sort_venvs(&mut result.stale_venvs);
+    sort_venvs(&mut result.removed_venvs);
 
     cleanup.disarm();
+    result.duration = started.elapsed();
+    Ok(result)
+}
 
-    clone.destination = destination.clone();
-    for venv in clone.stale_venvs.iter_mut().chain(&mut removed_venvs) {
-        if let Ok(relative) = venv.path.strip_prefix(&staging) {
-            venv.path = destination.join(relative);
-        }
-    }
-    Ok(SeedResult {
-        clone,
-        head,
-        removed_venvs,
-    })
+fn sort_venvs(venvs: &mut [StaleVenv]) {
+    venvs.sort_by(|left, right| left.path.cmp(&right.path));
 }
 
 /// Resolves `path` to the canonical top level of the worktree it names, and
@@ -190,22 +218,90 @@ fn new_destination(path: &Path) -> Result<PathBuf, CowError> {
     Ok(parent.join(name))
 }
 
-/// Linked worktrees inside `source`, relative to it. Their `.git` files point
-/// at the source repository's per-worktree state, so a copy would let Git
-/// commands in the clone change another worktree's index and `HEAD`.
-fn nested_worktrees(source: &Path) -> Result<Vec<PathBuf>, CowError> {
+/// Ignored entries of `source`, relative to it. `-z` keeps unusual names
+/// intact, and `--directory` reports a wholly ignored directory once.
+fn ignored_entries(source: &Path) -> Result<Vec<PathBuf>, CowError> {
+    let listing = git(
+        source,
+        [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )?;
+    Ok(listing
+        .split('\0')
+        .map(|entry| entry.trim_end_matches('/'))
+        .filter(|entry| !entry.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
+/// Every worktree of the repository except `source`, including the one just
+/// added.
+fn worktree_paths(source: &Path) -> Result<Vec<PathBuf>, CowError> {
     let listing = git(source, ["worktree", "list", "--porcelain", "-z"])?;
     Ok(listing
         .split('\0')
         .filter_map(|field| field.strip_prefix("worktree "))
         .filter_map(|path| fs::canonicalize(path).ok())
         .filter(|path| path != source)
-        .filter_map(|path| path.strip_prefix(source).ok().map(Path::to_path_buf))
         .collect())
 }
 
+fn is_excluded(entry: &Path) -> bool {
+    entry.components().any(|component| match component {
+        Component::Normal(name) => OTHER_VCS_DIRECTORIES
+            .iter()
+            .any(|excluded| name == OsStr::new(excluded)),
+        _ => true,
+    })
+}
+
+/// A copy of another worktree, or of a directory holding one, would carry its
+/// `.git` file, letting commands in the copy change that worktree's index and
+/// `HEAD`. Copying a directory that holds the new worktree would recurse.
+fn touches_worktree(entry: &Path, worktrees: &[PathBuf]) -> bool {
+    worktrees
+        .iter()
+        .any(|worktree| worktree.starts_with(entry) || entry.starts_with(worktree))
+}
+
+/// Creates the parent directories of `entry` inside `root`. Returns false,
+/// so the entry is skipped, when an existing parent is not a real directory:
+/// the checkout may have put a symlink there that points outside the worktree.
+fn prepare_parent(root: &Path, entry: &Path) -> Result<bool, CowError> {
+    let mut current = root.to_path_buf();
+    let Some(parent) = entry.parent() else {
+        return Ok(true);
+    };
+    for component in parent.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|error| {
+                    CowError::from_io("creating parent of ignored entry", &current, error)
+                })?;
+            }
+            Err(error) => {
+                return Err(CowError::from_io(
+                    "reading parent of ignored entry",
+                    &current,
+                    error,
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn worktree_add_args<'a>(destination: &'a Path, target: &'a WorktreeTarget) -> Vec<&'a OsStr> {
-    let mut args: Vec<&OsStr> = ["worktree", "add", "--quiet", "--no-checkout"]
+    let mut args: Vec<&OsStr> = ["worktree", "add", "--quiet"]
         .into_iter()
         .map(OsStr::new)
         .collect();
@@ -223,29 +319,6 @@ fn worktree_add_args<'a>(destination: &'a Path, target: &'a WorktreeTarget) -> V
         }
     }
     args
-}
-
-/// Replaces the `.git`-only directory Git created with the staged clone.
-fn move_into_place(staging: &Path, destination: &Path) -> Result<(), CowError> {
-    let git_file = destination.join(".git");
-    fs::rename(&git_file, staging.join(".git"))
-        .map_err(|error| CowError::from_io("moving worktree .git file", &git_file, error))?;
-    fs::remove_dir(destination).map_err(|error| {
-        CowError::from_io(
-            "removing placeholder worktree directory",
-            destination,
-            error,
-        )
-    })?;
-    transaction::rename_noreplace(staging, destination).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            CowError::DestinationExists {
-                path: destination.to_path_buf(),
-            }
-        } else {
-            CowError::from_io("exposing seeded worktree", destination, error)
-        }
-    })
 }
 
 fn command<I, S>(directory: &Path, args: I) -> Command
@@ -291,29 +364,24 @@ where
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn git_allow_failure<I, S>(directory: &Path, args: I) -> Result<(), CowError>
+fn git_best_effort<I, S>(directory: &Path, args: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    command(directory, args)
-        .output()
-        .map(drop)
-        .map_err(|error| CowError::from_io("running git", directory, error))
+    let _ = command(directory, args).output();
 }
 
 /// Undoes a partly finished seed. Each step is best-effort, because cleanup
 /// runs while an earlier error is already being returned.
 struct Cleanup {
     source: PathBuf,
-    staging: Option<PathBuf>,
     worktree: Option<PathBuf>,
     branch: Option<String>,
 }
 
 impl Cleanup {
     fn disarm(&mut self) {
-        self.staging = None;
         self.worktree = None;
         self.branch = None;
     }
@@ -321,22 +389,51 @@ impl Cleanup {
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Some(staging) = self.staging.take() {
-            let _ = transaction::remove_private(&staging);
-        }
         if let Some(worktree) = self.worktree.take() {
-            let mut remove = vec![
-                OsStr::new("worktree"),
-                OsStr::new("remove"),
-                "--force".as_ref(),
-            ];
-            remove.push(worktree.as_os_str());
-            let _ = git_allow_failure(&self.source, remove);
+            git_best_effort(
+                &self.source,
+                [
+                    OsStr::new("worktree"),
+                    OsStr::new("remove"),
+                    OsStr::new("--force"),
+                    worktree.as_os_str(),
+                ],
+            );
             let _ = transaction::remove_private(&worktree);
-            let _ = git_allow_failure(&self.source, ["worktree", "prune"]);
+            git_best_effort(&self.source, ["worktree", "prune"]);
         }
         if let Some(branch) = self.branch.take() {
-            let _ = git_allow_failure(&self.source, ["branch", "-q", "-D", branch.as_str()]);
+            git_best_effort(&self.source, ["branch", "-q", "-D", branch.as_str()]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{is_excluded, touches_worktree};
+
+    #[test]
+    fn other_vcs_directories_are_excluded_at_any_depth() {
+        assert!(is_excluded(Path::new(".jj")));
+        assert!(is_excluded(Path::new("vendor/lib/.hg")));
+        assert!(!is_excluded(Path::new("node_modules")));
+        assert!(!is_excluded(Path::new("build/.jjx")));
+    }
+
+    #[test]
+    fn entries_overlapping_a_worktree_are_detected() {
+        let worktrees = [PathBuf::from("/repo/.worktrees/lane")];
+        assert!(touches_worktree(Path::new("/repo/.worktrees"), &worktrees));
+        assert!(touches_worktree(
+            Path::new("/repo/.worktrees/lane"),
+            &worktrees
+        ));
+        assert!(touches_worktree(
+            Path::new("/repo/.worktrees/lane/target"),
+            &worktrees
+        ));
+        assert!(!touches_worktree(Path::new("/repo/target"), &worktrees));
     }
 }

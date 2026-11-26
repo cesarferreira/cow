@@ -47,8 +47,6 @@ pub enum CowError {
     Unavailable(&'static str),
     #[error("not the top level of a Git worktree: {path}", path = .path.display())]
     NotAWorktree { path: PathBuf },
-    #[error("seeding a worktree with submodules is not supported yet: {path}", path = .path.display())]
-    SubmodulesUnsupported { path: PathBuf },
     #[error("`git {command}` failed: {stderr}")]
     Git { command: String, stderr: String },
     #[error("I/O error while {operation} at {path}: {source}", path = .path.display())]
@@ -75,7 +73,6 @@ impl CowError {
             Self::Cancelled => "cancelled",
             Self::Unavailable(_) => "unavailable",
             Self::NotAWorktree { .. } => "not_a_worktree",
-            Self::SubmodulesUnsupported { .. } => "submodules_unsupported",
             Self::Git { .. } => "git",
             Self::Io { .. } => "io",
         }

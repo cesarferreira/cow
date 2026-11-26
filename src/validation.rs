@@ -13,6 +13,9 @@ pub(crate) struct ValidatedPaths {
     pub requested_source: PathBuf,
     pub source_root: File,
     pub destination: PathBuf,
+    /// More absolute paths that count as the source when looking for stale
+    /// virtualenvs, such as the worktree that contains a seeded entry.
+    pub extra_aliases: Vec<PathBuf>,
 }
 
 pub(crate) fn validate_paths(
@@ -105,6 +108,7 @@ where
         requested_source,
         source_root,
         destination,
+        extra_aliases: Vec::new(),
     })
 }
 
@@ -114,6 +118,11 @@ impl ValidatedPaths {
         let mut aliases = vec![self.source.clone()];
         if self.requested_source != self.source {
             aliases.push(self.requested_source.clone());
+        }
+        for alias in &self.extra_aliases {
+            if !aliases.contains(alias) {
+                aliases.push(alias.clone());
+            }
         }
         aliases
     }

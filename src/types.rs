@@ -102,9 +102,9 @@ pub struct SeedOptions {
 }
 
 impl SeedOptions {
-    /// Seeding requires copy-on-write by default. Without it, the seed would be
-    /// a full physical copy of the source, `.git` included, which is slower and
-    /// larger than a plain `git worktree add`. Set `clone` to allow a copy.
+    /// Seeding requires copy-on-write by default. Without it, every ignored
+    /// cache, such as `node_modules`, would be physically copied. Set `clone`
+    /// to allow that.
     pub fn new(target: WorktreeTarget) -> Self {
         Self {
             target,
@@ -116,15 +116,27 @@ impl SeedOptions {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SeedResult {
-    /// The clone of the source worktree. `destination` and stale venv paths
-    /// refer to the new worktree.
-    pub clone: CloneResult,
+    pub source: PathBuf,
+    pub destination: PathBuf,
     /// The commit the new worktree has checked out.
     pub head: String,
+    /// How the ignored entries were cloned: `None` when there were none,
+    /// `Copy` when any of them fell back to a physical copy.
+    pub strategy: Option<CloneStrategy>,
+    /// Ignored entries carried over from the source, relative to the worktree
+    /// root. A wholly ignored directory is one entry.
+    pub entries: Vec<PathBuf>,
+    pub logical_bytes: u64,
+    pub files: u64,
+    /// Sockets and FIFOs left out of the carried entries.
+    pub skipped: u64,
+    /// Kept virtualenvs that still refer to the source. Only filled when
+    /// [`SeedOptions::keep_stale_venvs`] is set.
+    pub stale_venvs: Vec<StaleVenv>,
     /// Virtualenvs that referred to the source and were therefore left out of
-    /// the new worktree. Empty when `keep_stale_venvs` is set; kept venvs are
-    /// then in `clone.stale_venvs`.
+    /// the new worktree.
     pub removed_venvs: Vec<StaleVenv>,
+    pub duration: Duration,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

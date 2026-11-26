@@ -42,6 +42,41 @@ pub fn clone_dir(
     clone_validated_with(paths, options, platform::clone_cow)
 }
 
+/// Clones one file or directory at `source`, an absolute path whose
+/// ancestors are trusted, to `destination`, which must not exist. Venvs that
+/// refer to any of `aliases` are reported as stale.
+pub(crate) fn clone_entry(
+    source: &Path,
+    destination: &Path,
+    options: CloneOptions,
+    aliases: &[std::path::PathBuf],
+) -> Result<CloneResult, CowError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let source_root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(source)
+        .map_err(|error| CowError::from_io("opening source entry", source, error))?;
+    let kind = source_root
+        .metadata()
+        .map_err(|error| CowError::from_io("reading source entry", source, error))?
+        .file_type();
+    if !kind.is_dir() && !kind.is_file() {
+        return Err(CowError::UnsupportedFileType {
+            path: source.to_path_buf(),
+        });
+    }
+    let paths = validation::ValidatedPaths {
+        source: source.to_path_buf(),
+        requested_source: source.to_path_buf(),
+        source_root,
+        destination: destination.to_path_buf(),
+        extra_aliases: aliases.to_vec(),
+    };
+    clone_validated_with(paths, options, platform::clone_cow)
+}
+
 fn clone_validated_with<F>(
     paths: validation::ValidatedPaths,
     options: CloneOptions,

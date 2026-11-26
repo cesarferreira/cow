@@ -1,12 +1,9 @@
-//! Compares three ways to create a worktree that has the source's ignored
-//! caches in place:
+//! Compares creating a worktree with and without its ignored caches:
 //!
 //! - `worktree`: plain `git worktree add --detach`, the baseline. It has no
 //!   ignored files.
-//! - `seed`: [`cow::seed_worktree`], which clones the whole worktree and lets
-//!   Git fix the tracked files that differ.
-//! - `checkout+ignored`: Worktrunk's design. `git worktree add`, then clone
-//!   only the entries `git ls-files --others --ignored --directory` lists.
+//! - `seed`: [`cow::seed_worktree`], the same checkout followed by a CoW clone
+//!   of every ignored entry of the source.
 //!
 //! Run it on a real repository, on the volume you care about:
 //!
@@ -21,14 +18,14 @@
 use std::{
     ffi::CString,
     fs,
-    os::unix::{ffi::OsStrExt, fs::symlink},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
 
 use clap::Parser;
-use cow::{CloneOptions, SeedOptions, WorktreeTarget, clone_dir, seed_worktree};
+use cow::{CloneOptions, SeedOptions, WorktreeTarget, seed_worktree};
 
 #[derive(Parser)]
 struct Args {
@@ -48,11 +45,7 @@ struct Args {
     #[arg(long, default_value_t = 40_000)]
     ignored: usize,
     /// Methods to run (comma-separated).
-    #[arg(
-        long,
-        value_delimiter = ',',
-        default_value = "worktree,seed,checkout+ignored"
-    )]
+    #[arg(long, value_delimiter = ',', default_value = "worktree,seed")]
     methods: Vec<String>,
 }
 
@@ -132,13 +125,9 @@ fn main() {
                     .unwrap();
                     format!(
                         "{:?}, {} venvs removed",
-                        result.clone.strategy,
+                        result.strategy,
                         result.removed_venvs.len()
                     )
-                }
-                "checkout+ignored" => {
-                    worktree_add(&source, &destination);
-                    copy_ignored(&source, &destination, options)
                 }
                 other => panic!("unknown method {other}"),
             };
@@ -173,36 +162,6 @@ fn report(method: &str, samples: &mut [Sample]) {
         allocated[allocated.len() / 2] / (1024 * 1024),
         samples[0].detail
     );
-}
-
-/// Worktrunk's `copy-ignored`: clone each wholly ignored directory as a tree,
-/// and each ignored file on its own.
-fn copy_ignored(source: &Path, destination: &Path, options: CloneOptions) -> String {
-    let mut strategies = std::collections::BTreeMap::new();
-    for entry in ignored_entries(source) {
-        let from = source.join(&entry);
-        let to = destination.join(&entry);
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        let Ok(metadata) = fs::symlink_metadata(&from) else {
-            continue;
-        };
-        if metadata.is_dir() {
-            let result = clone_dir(&from, &to, options).unwrap();
-            *strategies
-                .entry(format!("{:?}", result.strategy))
-                .or_insert(0) += 1;
-        } else if metadata.file_type().is_symlink() {
-            symlink(fs::read_link(&from).unwrap(), &to).unwrap();
-        } else if metadata.is_file() {
-            // std::fs::copy clones with fclonefileat on macOS and uses
-            // copy_file_range on Linux, which reflinks where supported.
-            fs::copy(&from, &to).unwrap();
-            *strategies.entry(String::from("file")).or_insert(0) += 1;
-        }
-    }
-    format!("{strategies:?}")
 }
 
 fn ignored_entries(source: &Path) -> Vec<String> {
