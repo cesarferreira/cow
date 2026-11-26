@@ -11,6 +11,15 @@
 //! cargo run --release --example seed_bench -- --repo ~/code/project
 //! ```
 //!
+//! Creation time alone favours the plain worktree, which does less work. What
+//! seeding buys is the rebuild it avoids, so pass the command that makes a
+//! worktree usable, and the table reports it too:
+//!
+//! ```text
+//! cargo run --release --example seed_bench -- --repo ~/code/project \
+//!     --then "./gradlew assembleDebug --offline"
+//! ```
+//!
 //! Without `--repo`, it generates a synthetic repository first. Worktrees are
 //! created in a scratch directory next to the repository, so they are on the
 //! same volume, and removed after each run.
@@ -44,6 +53,10 @@ struct Args {
     /// Synthetic fixture: ignored files under node_modules/ and build/.
     #[arg(long, default_value_t = 40_000)]
     ignored: usize,
+    /// Shell command to run in each new worktree after creating it, such as a
+    /// build or `npm install`. Its time is reported separately.
+    #[arg(long)]
+    then: Option<String>,
     /// Methods to run (comma-separated).
     #[arg(long, value_delimiter = ',', default_value = "worktree,seed")]
     methods: Vec<String>,
@@ -51,12 +64,16 @@ struct Args {
 
 struct Sample {
     time: Duration,
+    then: Option<Duration>,
     allocated: i64,
     detail: String,
 }
 
 fn main() {
     let args = Args::parse();
+    if let Some(repo) = &args.repo {
+        ensure_top_level(&fs::canonicalize(repo).unwrap());
+    }
     let scratch = match &args.repo {
         Some(repo) => {
             let parent = fs::canonicalize(repo)
@@ -98,8 +115,8 @@ fn main() {
     );
     println!();
     println!(
-        "{:<18} {:>9} {:>9} {:>9} {:>12}  detail",
-        "method", "median", "min", "max", "allocated"
+        "{:<18} {:>9} {:>9} {:>9} {:>12} {:>10}  detail",
+        "method", "median", "min", "max", "allocated", "then"
     );
 
     for method in &args.methods {
@@ -134,10 +151,23 @@ fn main() {
             let time = started.elapsed();
             let allocated = used_bytes(&scratch) as i64 - before as i64;
             assert_clean(&destination);
+            let then = args
+                .then
+                .as_deref()
+                .map(|then| run_then(&destination, then));
+            eprintln!(
+                "{method} run {run}/{}{}: {:.1} s{}",
+                args.runs,
+                if run == 0 { " (warm-up)" } else { "" },
+                time.as_secs_f64(),
+                then.map(|then| format!(", then {:.1} s", then.as_secs_f64()))
+                    .unwrap_or_default()
+            );
             remove_worktree(&source, &destination);
             if run > 0 {
                 samples.push(Sample {
                     time,
+                    then,
                     allocated,
                     detail,
                 });
@@ -152,16 +182,55 @@ fn report(method: &str, samples: &mut [Sample]) {
     times.sort();
     let mut allocated: Vec<i64> = samples.iter().map(|s| s.allocated).collect();
     allocated.sort();
+    let mut then: Vec<Duration> = samples.iter().filter_map(|s| s.then).collect();
+    then.sort();
     let ms = |d: Duration| format!("{:.0} ms", d.as_secs_f64() * 1000.0);
     println!(
-        "{:<18} {:>9} {:>9} {:>9} {:>9} MiB  {}",
+        "{:<18} {:>9} {:>9} {:>9} {:>9} MiB {:>10}  {}",
         method,
         ms(times[times.len() / 2]),
         ms(times[0]),
         ms(times[times.len() - 1]),
         allocated[allocated.len() / 2] / (1024 * 1024),
+        then.get(then.len() / 2)
+            .map(|d| ms(*d))
+            .unwrap_or_else(|| "-".into()),
         samples[0].detail
     );
+}
+
+/// `git worktree add` checks out the whole repository, so benchmarking a
+/// subdirectory of a monorepo would silently time a full monorepo checkout.
+fn ensure_top_level(path: &Path) {
+    let top_level = git(path, &["rev-parse", "--show-toplevel"]);
+    let top_level = fs::canonicalize(top_level.trim_end_matches('\n')).unwrap();
+    if top_level != path {
+        eprintln!(
+            "{} is inside the repository at {}.\n\
+             A worktree always holds the whole repository, so pass --repo {}.",
+            path.display(),
+            top_level.display(),
+            top_level.display()
+        );
+        std::process::exit(2);
+    }
+}
+
+/// Runs `command` through the shell in `worktree` and returns its duration.
+fn run_then(worktree: &Path, command: &str) -> Duration {
+    let started = Instant::now();
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(worktree)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "`{command}` failed in {}",
+        worktree.display()
+    );
+    started.elapsed()
 }
 
 fn ignored_entries(source: &Path) -> Vec<String> {
