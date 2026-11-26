@@ -122,6 +122,34 @@ reported in the `skipped` count rather than aborting the clone. This matters
 for live Git repositories, which keep a `.git/fsmonitor--daemon.ipc` socket
 when `core.fsmonitor` is enabled. Device nodes remain a hard error.
 
+### Python virtualenvs
+
+A virtualenv is not relocatable: it records its absolute path in script
+shebangs, `activate`, `pyvenv.cfg`, and editable-install `.pth` files. A cloned
+venv therefore keeps using the source. `pip` and `pytest` run from the source's
+venv, and `import yourpackage` loads the source's code instead of the clone's.
+Nothing fails, so the clone looks healthy while it tests the wrong tree.
+
+`cow` detects these venvs and warns after cloning. It does not rewrite them:
+
+```text
+✓ Cloned /code/project → /code/experiment using reflink (152 ms)
+⚠ 1 Python virtualenv still refers to the source by absolute path:
+    .venv (9 files: pyvenv.cfg, bin/activate, bin/activate.csh, +6 more)
+  Its scripts and editable imports would use /code/project. Recreate it in the clone before use.
+```
+
+Recreate the venv in the clone before use, for example with `uv sync` or
+`python -m venv --clear .venv` followed by your install command. With `--json`,
+the same information is in `stale_venvs`, which is an empty list when nothing
+was found. Library callers get it in `CloneResult::stale_venvs`.
+
+Detection checks every directory that contains `pyvenv.cfg`. It looks for the
+source path, both canonical and as you typed it, in `pyvenv.cfg`, `bin/`, and
+the `.pth` and `direct_url.json` files in `site-packages`. A venv whose path
+was recorded through some other symlinked spelling of the source is not
+detected.
+
 <a id="performance"></a>
 ## Performance: CoW vs copy vs Git worktree
 

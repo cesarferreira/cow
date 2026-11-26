@@ -6,12 +6,14 @@ mod transaction;
 mod tree;
 mod types;
 mod validation;
+mod venv;
 
 use std::{fs::File, path::Path, time::Instant};
 
 pub use error::CowError;
 pub use types::{
-    CloneOptions, CloneResult, CloneStrategy, CowCapability, FilesystemInfo, StrategyPreference,
+    CloneOptions, CloneResult, CloneStrategy, CowCapability, FilesystemInfo, StaleVenv,
+    StrategyPreference,
 };
 
 #[doc(hidden)]
@@ -81,6 +83,12 @@ where
             }
         }
     };
+    let stale_venvs = venv::find_stale(
+        &stats.venv_roots,
+        guard.path(),
+        &paths.destination,
+        &paths.source_aliases(),
+    );
     guard.commit()?;
     Ok(CloneResult {
         source: paths.source,
@@ -89,6 +97,7 @@ where
         logical_bytes: stats.logical_bytes,
         files: stats.files,
         skipped: stats.skipped,
+        stale_venvs,
         duration: started.elapsed(),
     })
 }

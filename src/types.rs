@@ -61,7 +61,22 @@ pub struct CloneResult {
     pub files: u64,
     /// Sockets and FIFOs found in the source and left out of the destination.
     pub skipped: u64,
+    /// Python virtualenvs in the destination that still refer to the source
+    /// by absolute path. See [`StaleVenv`].
+    pub stale_venvs: Vec<StaleVenv>,
     pub duration: Duration,
+}
+
+/// A Python virtualenv copied into the destination that still embeds the
+/// source's absolute path. Its scripts run from, and its editable installs
+/// import, the source directory rather than the clone. Recreate it in the
+/// clone before using it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StaleVenv {
+    /// The venv's root directory in the destination.
+    pub path: PathBuf,
+    /// Files that refer to the source, relative to `path`.
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -54,6 +54,8 @@ pub(crate) struct TreeStats {
     pub logical_bytes: u64,
     pub files: u64,
     pub skipped: u64,
+    /// Destination directories holding a venv marker, for later inspection.
+    pub venv_roots: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug)]
@@ -165,9 +167,15 @@ pub(crate) fn measure_tree(path: &Path) -> Result<TreeStats, BackendError> {
         {
             let entry = entry.map_err(|error| io_error("reading directory entry", path, error))?;
             let child = measure_tree(&entry.path())?;
+            if entry.file_name() == crate::venv::MARKER
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                stats.venv_roots.push(path.to_path_buf());
+            }
             stats.files += child.files;
             stats.logical_bytes += child.logical_bytes;
             stats.skipped += child.skipped;
+            stats.venv_roots.extend(child.venv_roots);
         }
     } else if EntryAction::for_kind(metadata.mode() & FILE_TYPE_MASK) == EntryAction::Skip {
         // Unlike the per-file Linux backend, clonefile does reproduce sockets and
@@ -288,6 +296,9 @@ where
                 ensure_same_raw_entry(&source_entry, &before, &opened)?;
                 regular_file(&source_entry, &input, &destination_entry)?;
                 restore_metadata(&destination_entry, &opened)?;
+                if name == crate::venv::MARKER {
+                    stats.venv_roots.push(destination.to_path_buf());
+                }
                 stats.files += 1;
                 stats.logical_bytes += opened.len;
             }

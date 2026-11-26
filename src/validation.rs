@@ -8,6 +8,9 @@ use crate::CowError;
 
 pub(crate) struct ValidatedPaths {
     pub source: PathBuf,
+    /// The source as the caller named it, made absolute but with symlinks
+    /// unresolved. Tools inside the tree may have recorded this spelling.
+    pub requested_source: PathBuf,
     pub source_root: File,
     pub destination: PathBuf,
 }
@@ -48,6 +51,9 @@ where
         });
     }
 
+    let requested_source = std::path::absolute(source)
+        .map(|path| path.components().collect::<PathBuf>())
+        .unwrap_or_else(|_| source.to_path_buf());
     let source = std::fs::canonicalize(source)
         .map_err(|source_error| CowError::from_io("canonicalizing source", source, source_error))?;
     before_source_open();
@@ -96,9 +102,21 @@ where
 
     Ok(ValidatedPaths {
         source,
+        requested_source,
         source_root,
         destination,
     })
+}
+
+impl ValidatedPaths {
+    /// Every absolute spelling of the source that may appear inside the tree.
+    pub(crate) fn source_aliases(&self) -> Vec<PathBuf> {
+        let mut aliases = vec![self.source.clone()];
+        if self.requested_source != self.source {
+            aliases.push(self.requested_source.clone());
+        }
+        aliases
+    }
 }
 
 #[cfg(test)]

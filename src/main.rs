@@ -72,7 +72,14 @@ struct CloneOutput {
     logical_bytes: u64,
     files: u64,
     skipped: u64,
+    stale_venvs: Vec<StaleVenvOutput>,
     duration_ms: u64,
+}
+
+#[derive(Serialize)]
+struct StaleVenvOutput {
+    path: String,
+    files: Vec<String>,
 }
 
 impl From<&CloneResult> for CloneOutput {
@@ -85,6 +92,18 @@ impl From<&CloneResult> for CloneOutput {
             logical_bytes: result.logical_bytes,
             files: result.files,
             skipped: result.skipped,
+            stale_venvs: result
+                .stale_venvs
+                .iter()
+                .map(|venv| StaleVenvOutput {
+                    path: venv.path.display().to_string(),
+                    files: venv
+                        .files
+                        .iter()
+                        .map(|file| file.display().to_string())
+                        .collect(),
+                })
+                .collect(),
             duration_ms: result.duration.as_millis().min(u128::from(u64::MAX)) as u64,
         }
     }
@@ -155,6 +174,7 @@ fn run(cli: Cli) -> ExitCode {
                         print_json(&CloneOutput::from(&result));
                     } else {
                         print_clone(&result, verbose);
+                        print_stale_venvs(&result);
                     }
                     ExitCode::SUCCESS
                 }
@@ -232,6 +252,62 @@ fn print_clone(result: &CloneResult, verbose: bool) {
             }
         );
     }
+}
+
+/// Stale venvs are a warning, not a failure: the clone is complete, but using
+/// the venv as-is would silently run the source's code.
+fn print_stale_venvs(result: &CloneResult) {
+    if result.stale_venvs.is_empty() {
+        return;
+    }
+    let count = result.stale_venvs.len();
+    eprintln!(
+        "⚠ {count} Python {} still {} to the source by absolute path:",
+        if count == 1 {
+            "virtualenv"
+        } else {
+            "virtualenvs"
+        },
+        if count == 1 { "refers" } else { "refer" },
+    );
+    for venv in &result.stale_venvs {
+        let shown = venv
+            .path
+            .strip_prefix(&result.destination)
+            .unwrap_or(&venv.path);
+        let examples: Vec<String> = venv
+            .files
+            .iter()
+            .take(3)
+            .map(|file| file.display().to_string())
+            .collect();
+        let more = venv.files.len().saturating_sub(examples.len());
+        eprintln!(
+            "    {} ({} {}: {}{})",
+            shown.display(),
+            venv.files.len(),
+            if venv.files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
+            examples.join(", "),
+            if more > 0 {
+                format!(", +{more} more")
+            } else {
+                String::new()
+            },
+        );
+    }
+    let (possessive, object) = if count == 1 {
+        ("Its", "it")
+    } else {
+        ("Their", "them")
+    };
+    eprintln!(
+        "  {possessive} scripts and editable imports would use {}. Recreate {object} in the clone before use.",
+        result.source.display()
+    );
 }
 
 fn print_info(info: &FilesystemInfo) {
