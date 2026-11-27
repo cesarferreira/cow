@@ -123,9 +123,14 @@ pub struct SeedResult {
     /// How the ignored entries were cloned: `None` when there were none,
     /// `Copy` when any of them fell back to a physical copy.
     pub strategy: Option<CloneStrategy>,
+    /// The `.worktreeinclude` file that selected the entries, or `None` when
+    /// the source has none and every ignored entry was eligible.
+    pub include_file: Option<PathBuf>,
     /// Ignored entries carried over from the source, relative to the worktree
     /// root. A wholly ignored directory is one entry.
     pub entries: Vec<PathBuf>,
+    /// Ignored entries left out because the include file does not match them.
+    pub not_included: u64,
     pub logical_bytes: u64,
     pub files: u64,
     /// Sockets and FIFOs left out of the carried entries.

@@ -18,8 +18,10 @@
 //! 2. List the source's ignored entries with
 //!    `git ls-files --others --ignored --exclude-standard --directory`, where a
 //!    wholly ignored directory is one entry.
-//! 3. Clone each entry that does not already exist in the new worktree.
-//! 4. Remove cloned virtualenvs that still refer to the source.
+//! 3. If the source has a `.worktreeinclude` file, keep only the entries it
+//!    matches.
+//! 4. Clone each entry that does not already exist in the new worktree.
+//! 5. Remove cloned virtualenvs that still refer to the source.
 //!
 //! If a step fails, the worktree and a branch created by this call are
 //! removed.
@@ -32,6 +34,8 @@ use std::{
     process::Command,
     time::Instant,
 };
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::{
     CloneStrategy, CowError, SeedOptions, SeedResult, StaleVenv, WorktreeTarget, transaction,
@@ -54,6 +58,10 @@ const REPOSITORY_ENV: [&str; 7] = [
 /// Worktrunk leaves out the same names.
 const OTHER_VCS_DIRECTORIES: [&str; 6] = [".jj", ".hg", ".sl", ".svn", ".pijul", ".bzr"];
 
+/// Lists, in `.gitignore` syntax, the ignored entries to carry over. Worktrunk
+/// and Claude Code read the same file.
+const INCLUDE_FILE: &str = ".worktreeinclude";
+
 /// Creates a Git worktree at `destination` with `git worktree add`, then
 /// clones the ignored files of the worktree at `source` into it.
 ///
@@ -61,6 +69,13 @@ const OTHER_VCS_DIRECTORIES: [&str; 6] = [".jj", ".hg", ".sl", ".svn", ".pijul",
 /// linked one. `destination` must not exist. Tracked files come from the
 /// normal checkout. Untracked files that are not ignored are not carried
 /// over. An ignored entry that the checkout already created is left alone.
+///
+/// If the source has a `.worktreeinclude` file, only the ignored entries it
+/// matches are carried over. It uses `.gitignore` syntax, and an entry also
+/// matches when one of its parent directories does. Patterns are matched
+/// against the listed entries, so a pattern for a path inside a wholly
+/// ignored directory, such as `node_modules/.cache/`, matches nothing; name
+/// the directory itself instead.
 ///
 /// Left out of the carried entries:
 ///
@@ -90,6 +105,9 @@ pub fn seed_worktree(
         aliases.push(requested_source);
     }
 
+    // Read before the checkout, which can take minutes in a large repository.
+    let include = include_matcher(&source)?;
+
     git(&source, worktree_add_args(&destination, &options.target))?;
     let mut cleanup = Cleanup {
         source: source.clone(),
@@ -106,7 +124,9 @@ pub fn seed_worktree(
         destination: destination.clone(),
         head: git(&destination, ["rev-parse", "HEAD"])?.trim().to_owned(),
         strategy: None,
+        include_file: include.as_ref().map(|_| source.join(INCLUDE_FILE)),
         entries: Vec::new(),
+        not_included: 0,
         logical_bytes: 0,
         files: 0,
         skipped: 0,
@@ -116,6 +136,12 @@ pub fn seed_worktree(
     };
     for entry in ignored_entries(&source)? {
         if is_excluded(&entry) || touches_worktree(&source.join(&entry), &worktrees) {
+            continue;
+        }
+        if let Some(include) = &include
+            && !is_included(include, &source, &entry)
+        {
+            result.not_included += 1;
             continue;
         }
         let from = source.join(&entry);
@@ -238,6 +264,49 @@ fn ignored_entries(source: &Path) -> Result<Vec<PathBuf>, CowError> {
         .filter(|entry| !entry.is_empty())
         .map(PathBuf::from)
         .collect())
+}
+
+/// Reads `source/.worktreeinclude`. Returns `None` when there is no such file,
+/// so every ignored entry is carried over.
+fn include_matcher(source: &Path) -> Result<Option<Gitignore>, CowError> {
+    let path = source.join(INCLUDE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(CowError::from_io(
+                "reading include file",
+                &path,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(CowError::from_io("reading include file", &path, error)),
+    }
+    let mut builder = GitignoreBuilder::new(source);
+    if let Some(error) = builder.add(&path) {
+        return Err(include_error(&path, error));
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|error| include_error(&path, error))
+}
+
+fn include_error(path: &Path, error: ignore::Error) -> CowError {
+    CowError::from_io(
+        "reading include file",
+        path,
+        std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()),
+    )
+}
+
+/// True when `entry` or one of its parent directories matches a pattern of
+/// the include file, and the last matching pattern is not negated.
+fn is_included(include: &Gitignore, source: &Path, entry: &Path) -> bool {
+    let is_dir = fs::symlink_metadata(source.join(entry)).is_ok_and(|metadata| metadata.is_dir());
+    include
+        .matched_path_or_any_parents(entry, is_dir)
+        .is_ignore()
 }
 
 /// Every worktree of the repository except `source`, including the one just

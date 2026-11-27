@@ -464,3 +464,85 @@ fn seeding_requires_cow_by_default() {
     let options = SeedOptions::new(new_branch("seeded", None));
     assert_eq!(options.clone, CloneOptions::require_cow());
 }
+
+#[test]
+fn a_worktreeinclude_file_selects_the_carried_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    fs::create_dir_all(source.join("cache/nested")).unwrap();
+    fs::write(source.join("cache/nested/deep"), "deep\n").unwrap();
+    // `cache/` matches the directory, `*.generated` a file in a subdirectory,
+    // `wip.txt` an untracked file that is not ignored, and `!.env` nothing,
+    // because `.env` is not otherwise included.
+    fs::write(
+        source.join(".worktreeinclude"),
+        "# caches only\ncache/\n*.generated\nwip.txt\n!.env\n",
+    )
+    .unwrap();
+    let destination = root.path().join("seeded");
+
+    let result = seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
+
+    assert_eq!(sorted(&result.entries), ["cache", "src/schema.generated"]);
+    assert_eq!(
+        result.include_file,
+        Some(source.canonicalize().unwrap().join(".worktreeinclude"))
+    );
+    assert_eq!(result.not_included, 1);
+    assert!(destination.join("cache/nested/deep").is_file());
+    assert!(!destination.join(".env").exists());
+    assert!(!destination.join("wip.txt").exists());
+}
+
+#[test]
+fn a_negated_include_pattern_leaves_an_entry_out() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    fs::write(source.join(".worktreeinclude"), "*\n!cache/\n").unwrap();
+    let destination = root.path().join("seeded");
+
+    let result = seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
+
+    assert_eq!(sorted(&result.entries), [".env", "src/schema.generated"]);
+    assert!(!destination.join("cache").exists());
+}
+
+#[test]
+fn an_include_pattern_matches_through_a_parent_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    fs::write(source.join(".worktreeinclude"), "src/\n").unwrap();
+    let destination = root.path().join("seeded");
+
+    let result = seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
+
+    assert_eq!(sorted(&result.entries), ["src/schema.generated"]);
+    assert_eq!(result.not_included, 2);
+}
+
+#[test]
+fn without_a_worktreeinclude_file_every_ignored_entry_is_eligible() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    let destination = root.path().join("seeded");
+
+    let result = seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap();
+
+    assert_eq!(result.include_file, None);
+    assert_eq!(result.not_included, 0);
+}
+
+#[test]
+fn an_include_path_that_is_not_a_file_is_rejected_before_the_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let source = repository(root.path());
+    fs::create_dir(source.join(".worktreeinclude")).unwrap();
+    let destination = root.path().join("seeded");
+
+    let error =
+        seed_worktree(&source, &destination, options(new_branch("seeded", None))).unwrap_err();
+
+    assert!(matches!(error, CowError::Io { .. }), "{error:?}");
+    assert!(!destination.exists());
+    assert_eq!(git(&source, &["branch", "--list", "seeded"]), "");
+}

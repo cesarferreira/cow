@@ -141,8 +141,10 @@ fn main() {
                     )
                     .unwrap();
                     format!(
-                        "{:?}, {} venvs removed",
+                        "{:?}, {} entries carried, {} not in .worktreeinclude, {} venvs removed",
                         result.strategy,
+                        result.entries.len(),
+                        result.not_included,
                         result.removed_venvs.len()
                     )
                 }

@@ -176,7 +176,28 @@ Tracked files come from Git's own checkout, so hooks, Git LFS, and sparse
 checkout behave as with `git worktree add`. The ignored entries are what
 `git ls-files --others --ignored --exclude-standard --directory` lists; a
 wholly ignored directory is cloned as one tree. Untracked files that are not
-ignored are not carried over. Seeding leaves out:
+ignored are not carried over.
+
+To carry over only some ignored entries, add a `.worktreeinclude` file to the
+source worktree's root, the same file Worktrunk and Claude Code read. It uses
+`.gitignore` syntax, and only ignored entries that it matches, directly or
+through a parent directory, are carried over:
+
+```gitignore
+# .worktreeinclude in a monorepo: Android caches, not the root node_modules
+apps/android/.gradle/
+apps/android/build/
+apps/android/**/build/
+.env
+```
+
+Patterns are matched against the listed entries, so a pattern for a path
+inside a wholly ignored directory, such as `node_modules/.cache/`, matches
+nothing. `SeedResult` reports the file in `include_file` and the entries it
+left out in `not_included`. Without the file, every ignored entry is carried
+over.
+
+Seeding also leaves out:
 
 - virtualenvs that record the source's absolute path (listed in
   `removed_venvs`; set `keep_stale_venvs` to keep them)
